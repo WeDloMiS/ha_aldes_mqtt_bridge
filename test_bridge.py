@@ -465,6 +465,164 @@ class DiagnosticsTests(unittest.TestCase):
         self.connect()
         self.assertNotIn("mode_command", self.diag.session)
 
+    def test_mode_history_latency_and_reconnect(self):
+        with mock.patch.object(time, "monotonic", return_value=1000) as clock:
+            self.diag.mode_sent(self.session, b._macro_payload("Boost"))
+            clock.return_value += 2
+            self.diag.mode_seen(self.session, "Z")
+            self.assertEqual(self.diag.commands["mode_history"][0]["status"], "pending")
+            clock.return_value += 1.125
+            self.diag.mode_seen(self.session, "Y")
+            self.diag.mode_seen(self.session, "V")
+        self.connect()
+        self.diag.flush(self.bridge)
+        state = self.last("session")
+        self.assertNotIn("mode_command", state)
+        item, = state["mode_history"]
+        self.assertEqual((item["target"], item["status"], item["observed"], item["delay_seconds"]),
+                         ("Y", "observed", "Y", 3.125))
+        self.assertEqual(state["mode_counts"]["observed"], 1)
+        self.assertEqual(self.load().commands, self.diag.commands)
+        self.assertNotIn("mode_history", json.loads(self.path.read_text()))
+
+    def test_mode_replacement_deadline_and_interruption(self):
+        with mock.patch.object(time, "monotonic", return_value=1000) as clock:
+            for name in ("Daily", "Holiday", "Guest"):
+                self.diag.mode_sent(self.session, b._macro_payload(name))
+            clock.return_value = 1900
+            self.diag.mode_seen(self.session, "X")
+            self.diag.mode_sent(self.session, b._macro_payload("Boost"))
+            new = self.connect()
+            self.diag.mode_seen(self.session, "Y")
+            self.diag.mode_seen(new, "Y")
+        self.diag.flush(self.bridge)
+        saved = self.load().commands
+        self.assertEqual([(r["target"], r["status"]) for r in saved["mode_history"]],
+                         [("Y", "interrupted"), ("X", "unconfirmed"),
+                          ("W", "replaced"), ("V", "replaced")])
+        self.assertEqual(saved["mode_counts"], dict(observed=0, interrupted=1, replaced=2, unconfirmed=1))
+        self.assertIsNone(self.diag.mode_deadline)
+        new.sock.sendall.assert_not_called()
+
+    def test_pending_restart_never_replays(self):
+        self.diag.mode_sent(self.session, b._macro_payload("Daily"))
+        self.diag.mode_seen(self.session, "X")
+        self.bridge.client.is_connected.return_value = False
+        self.diag.flush(self.bridge)
+        recovered = self.load()
+        self.assertIsNone(recovered.mode_deadline)
+        recovered.connected(self.session)
+        recovered.mode_seen(self.session, "V")
+        recovered.flush(self.bridge)
+        self.assertEqual(self.load().commands["mode_counts"]["interrupted"], 1)
+        self.assertEqual(recovered.commands["mode_history"][0]["status"], "interrupted")
+        self.assertNotIn("mode_command", recovered.session)
+        self.session.sock.sendall.assert_not_called()
+        self.bridge.publish.assert_not_called()
+
+    def test_ten_modes_and_independent_totals(self):
+        for i in range(13):
+            self.diag.mode_sent(self.session, b._macro_payload("Daily" if i % 2 else "Guest"))
+            self.diag.mode_seen(self.session, "V" if i % 2 else "X")
+        self.diag.flush(self.bridge)
+        saved = self.load().commands
+        self.assertEqual(len(saved["mode_history"]), 10)
+        self.assertEqual([x["target"] for x in saved["mode_history"]], ["X", "V"] * 5)
+        self.assertEqual(saved["mode_counts"]["observed"], 13)
+
+    def test_invalid_mode_metadata_not_republished(self):
+        self.diag.mode_sent(self.session, b._macro_payload("Daily"))
+        self.diag.mode_seen(self.session, "V")
+        self.diag.shutdown()
+        self.diag.flush(self.bridge)
+        data = self.diag.commands
+        row = data["mode_history"][0]
+        for bad in [dict(row, secret="private"), dict(row, delay_seconds=float("nan")),
+                    dict(row, sent_at="not-a-date"), dict(row, observed="X"),
+                    dict(row, target="private"), dict(row, delay_seconds=True)]:
+            self.diag.command_path.write_text(json.dumps(dict(data, mode_history=[bad])))
+            restored = self.load()
+            self.assertEqual(restored.commands, b.diagnostics.empty_commands())
+            self.assertEqual(restored.data["disconnections"], 1)
+        for bad in [dict(mode_history=[row]*11), dict(last_rejection={"reason": "private"}),
+                    dict(mode_counts={}), dict(command_rejections={"secret": True})]:
+            self.diag.command_path.write_text(json.dumps(dict(data, **bad)))
+            self.assertEqual(self.load().commands, b.diagnostics.empty_commands())
+
+    def test_rejections_do_not_expose_payload_or_change_target(self):
+        self.diag.mode_sent(self.session, b._macro_payload("Guest"))
+        prefix = b.PREFIX + "/cmd/macro/_select"
+        msg = types.SimpleNamespace(topic=prefix, payload=b"private", retain=True)
+        b.UpstreamBridge._on_message(self.bridge, None, None, msg)
+        b.cmd_callback(prefix, msg.payload)
+        self.assertFalse(self.session.queue_command("bad/#", b"private", 1))
+        self.session.commands.put_nowait((time.monotonic()-60, "test", b"private", 1))
+        self.session.drain_commands()
+        for _ in range(b.MAX_PENDING_COMMANDS):
+            self.assertTrue(self.session.queue_command("test", b"private", 1))
+        self.assertFalse(self.session.queue_command("test", b"private", 1))
+        self.assertEqual(self.diag.session["mode_command"]["target"], "X")
+        self.session.close()
+        self.assertFalse(b.send_publish_to_box(b.DEVICE_ID, "test", b"private"))
+        self.diag.flush(self.bridge)
+        state = self.last("session")
+        self.assertEqual(state["command_rejections"], dict(retained=1, unknown_macro=1, invalid=1,
+                         queue_full=1, stale=1, session_closed=b.MAX_PENDING_COMMANDS,
+                         no_session=1, write_failed=0))
+        self.assertEqual(state["last_rejection"]["reason"], "no_session")
+        self.assertNotIn("private", self.diag.command_path.read_text())
+        self.assertEqual(self.load().commands, self.diag.commands)
+        self.session.sock.sendall.assert_not_called()
+
+    def test_command_write_failure_is_not_sent(self):
+        self.session.sock.sendall.side_effect = socket.timeout()
+        self.session.queue_command("test", b._macro_payload("Daily"), 1)
+        with self.assertRaises(b.SessionClosed):
+            self.session.drain_commands()
+        self.assertEqual(self.diag.commands["command_rejections"]["write_failed"], 1)
+        self.assertEqual(self.diag.commands["mode_history"], [])
+
+    def test_command_discovery_and_save_retry(self):
+        client = mock.Mock()
+        b.diagnostics.discover(client, b.PREFIX, b.HA_DISCO_PREFIX, b.DEVICE_BLOCK, 60, True)
+        config = next(json.loads(c.args[1]) for c in client.publish.call_args_list
+                      if c.args[0].endswith("/diag_session_mqtt/config"))
+        for key in ["mode_command", "tcp", *b.diagnostics.empty_commands()]:
+            self.assertIn(key, config["json_attributes_template"])
+        self.diag.mode_sent(self.session, b._macro_payload("Boost"))
+        with mock.patch.object(os, "replace", side_effect=OSError):
+            self.diag.flush(self.bridge)
+        self.assertEqual(self.last("session")["mode_history"][0]["status"], "pending")
+        self.assertTrue(self.diag.command_retry)
+        self.diag.shutdown()
+        self.diag.flush(self.bridge)
+        self.assertEqual(self.load().commands["mode_counts"]["interrupted"], 1)
+
+    def test_holiday_suffix_must_be_explicit(self):
+        for suffix in ("", "1j", "3d", "7J", "14j"):
+            self.assertTrue(json.loads(b._macro_payload("vacances" + suffix))["params"][0].startswith("W"))
+        for name in ("vacances15j", "vacances_stop_extra", "vacances_bad1d"):
+            b.cmd_callback(b.PREFIX + "/cmd/macro/_select", name.encode())
+        self.assertTrue(self.session.commands.empty())
+        self.assertEqual(self.diag.commands["command_rejections"]["unknown_macro"], 3)
+
+    def test_mode_timeout_precedes_replacement_and_close(self):
+        with mock.patch.object(time, "monotonic", return_value=1000) as clock:
+            self.diag.mode_sent(self.session, b._macro_payload("Daily"))
+            clock.return_value += 901
+            self.diag.mode_sent(self.session, b._macro_payload("Boost"))
+            clock.return_value += 900
+            self.diag.closed(self.session, "peer_closed")
+        self.assertEqual([x["status"] for x in self.diag.commands["mode_history"]],
+                         ["unconfirmed", "unconfirmed"])
+
+    def test_non_selectable_payloads_never_start_tracking(self):
+        for name in ("vacances_stop", "programme", "override_on"):
+            self.diag.mode_sent(self.session, b._macro_payload(name))
+        for params in ("V", ["X", 1], ["W"+"0"*30], [None]):
+            self.diag.mode_sent(self.session, json.dumps(dict(method="changeMode", params=params)))
+        self.assertEqual(self.diag.commands["mode_history"], [])
+
     def test_discovery_and_cleanup(self):
         client = mock.Mock()
         args = (client, b.PREFIX, b.HA_DISCO_PREFIX, b.DEVICE_BLOCK, 60)

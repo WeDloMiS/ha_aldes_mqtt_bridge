@@ -2,16 +2,37 @@
 
 Application Home Assistant OS pour collecter localement les mesures d'une Aldes EasyHome PureAir Compact Connect équipée d'une AldesConnect Box, et piloter ses modes via MQTT.
 
-**Version 1.3.0** — mesures datées, observation du mode demandé et diagnostic TCP en session.
+**Version 1.3.1** — historique des demandes de mode, délais d’observation et diagnostic des refus.
 
 Ce projet est un fork communautaire, non affilié à Aldes. Il émule le point de terminaison MQTT/TLS Azure attendu par la Box et transmet les données à Mosquitto. La télémétrie de ce pont n'est pas relayée vers Azure ; cela ne garantit pas que la Box n'effectue aucune autre connexion Internet.
+
+## Nouveautés et migration 1.3.1
+
+Sauvegarder l’application et ses données, conserver les options et mettre à jour le pont seul. Les 34 entités, les quatre modes, les topics et les délais de surveillance restent identiques. Les nouveaux attributs de **Session MQTT** sont disponibles avec les diagnostics actifs. Aucune commande supplémentaire n’est envoyée.
+
+| Attribut | Lecture |
+| --- | --- |
+| `mode_command` | Suivi de la session en cours, comme en 1.3.0. |
+| `mode_history` | Dix dernières demandes de mode écrites localement, la plus récente en premier, y compris après reconnexion. Liste vide avant la première demande. |
+| `mode_counts` | Totaux par résultat final, indépendants de la limite de dix lignes. |
+| `command_rejections` | Compteurs par motif pour l’ensemble des commandes entrantes, y compris les commandes brutes. |
+| `last_rejection` | Dernier motif et date UTC (`reason`, `at`), ou `null`. Aucun contenu de commande, topic ou identifiant enregistré dans ce journal. |
+
+Chaque demande indique `target`, `sent_at` et `status`. Une demande `pending` reste ouverte jusqu’à la première cible concordante dans un nouveau message exploitable. Les champs `observed` et `observed_at` décrivent le dernier mode lu pendant le suivi. Quand la cible est observée, `delay_seconds` mesure le délai sur horloge monotone. Une concordance ne prouve pas que la commande a provoqué le changement.
+
+- `observed` indique une concordance avant 900 secondes. À partir de 900 secondes, `unconfirmed` indique une absence de confirmation, même si une observation arrive ensuite.
+- `replaced` indique qu’une autre demande suivie a été écrite avant la fin du suivi. `interrupted` signale une clôture de session ou une demande encore en attente dans la sauvegarde au démarrage. Aucun renvoi.
+- Les motifs de refus distinguent message marqué retenu (`retained`), macro inconnue (`unknown_macro`), session absente ou terminée (`no_session`, `session_closed`), enveloppe invalide (`invalid`), file pleine (`queue_full`), attente excessive (`stale`) et écriture non confirmée localement (`write_failed`). Une erreur d’écriture ne garantit pas que la Box n’a rien reçu.
+- **Compatibilité des macros**. Les suffixes Vacances non reconnus sont désormais refusés au lieu de déclencher une durée par défaut. Utiliser `Holiday`, `W`, `vacances`, ou `vacances` suivi de 1, 3, 7 ou 14 et de `j` ou `d`. La macro `vacances_stop` reste indépendante du suivi.
+
+Le pont publie ces attributs sur `<topic_prefix>/diagnostics/session` sans rétention. Les sauvegardes locales de `/data/mode_commands.json` et `/data/diagnostics.json` sont indépendantes. Un journal de commandes absent ou invalide démarre vide. Un arrêt brutal peut perdre les dernières mises à jour. La migration ne reconstitue pas les demandes antérieures. Après mise à jour, vérifier le signal, les anciens compteurs, les dates des mesures et la prochaine demande habituelle. Pour revenir en arrière, restaurer la sauvegarde complète.
 
 ## Nouveautés et migration 1.3.0
 
 Sauvegarder l’application et ses données, mettre à jour le pont seul, conserver les options et vérifier les 34 entités avec les diagnostics actifs. La découverte remplace les topics d’état des 13 capteurs et du sélecteur. Les identifiants, les quatre modes de l’interface et les topics de commande restent identiques. Attendre la première publication de chaque champ. Une restauration de la sauvegarde suivie de la redécouverte rétablit les anciens topics.
 
 - Le flux brut reste intact. Pour chaque champ reconnu et exploitable, le pont publie sur `<topic_prefix>/fields/<clé>` un JSON retenu contenant la valeur et `received_at` (heure UTC de réception par le pont). Exemple : `{"TmpCu":192,"received_at":"2026-01-01T10:00:00.000+00:00"}`. Les températures brutes sont en dixièmes de degré. Un champ absent, nul, non numérique pour une mesure, un produit explicitement différent ou un paquet marqué DUP ou RETAIN ne renouvelle pas la mesure. La relecture d’une valeur retenue conserve sa date. Cette date ne garantit ni la date d’échantillonnage physique ni la plausibilité de la valeur. Un rejeu sans marqueur est indétectable. Les valeurs sont conservées par le broker, sans rattrapage des pertes hors ligne.
-- **Session MQTT** ajoute `tcp` au dernier PINGREQ ou PUBLISH (mêmes champs que les fermetures, sinon null) et `mode_command`. Après écriture d’une commande de mode prise en charge, le pont indique `target`, `sent_at` et `status=pending`. Un nouveau ConVe correspondant dans les 15 minutes produit `observed` avec `observed_at`. Une valeur différente est visible dans `observed` et laisse la demande en attente. À échéance, le statut devient `unconfirmed`. Une nouvelle demande remplace la précédente. Le suivi s’efface en fin de session. Une concordance ne prouve ni la cause du changement ni la durée des vacances. Aucune commande automatique supplémentaire.
+- **Session MQTT** ajoute `tcp` au dernier PINGREQ ou PUBLISH (mêmes champs que les fermetures, sinon null) et `mode_command`. Après écriture d’une commande de mode prise en charge, le pont indique `target`, `sent_at` et `status=pending`. Un nouveau ConVe correspondant dans les 15 minutes produit `observed` avec `observed_at`. Une valeur différente est visible dans `observed` et laisse la demande en attente. À échéance, le statut devient `unconfirmed`. Une nouvelle demande remplace la précédente. Le champ `mode_command` s’efface en fin de session. Une concordance ne prouve ni la cause du changement ni la durée des vacances. Aucune commande automatique supplémentaire.
 - Les cibles suivies sont Daily (V), Holiday (W), Guest (X) et Boost (Y). Le programme Z reste lisible sur le mode brut. Les autres commandes, dont CMO, ne sont pas confirmées. Aucun indice de qualité d’air, unité PWM ou sens supplémentaire des champs non documentés n’est déduit. Le planning et les clés inconnues restent dans le flux brut.
 
 ## Nouveautés de la version 1.2.2
@@ -143,7 +164,7 @@ Sous `<topic_prefix>/diagnostics/`, les messages JSON utilisent `schema_version:
 | --- | --- | --- |
 | `availability` | Oui | `online` lors du signal, `offline` à l'arrêt ou par testament MQTT après détection de rupture. |
 | `heartbeat` | Non | `at`, `online`, `version`. Le signal dépend de la boucle d'écoute et de la progression du worker actif. |
-| `session` | Non | `connected`, `connected_at`, `last_packet_at`, `keepalive_seconds`. En session, aussi `ping_count`, `publish_count`, `last_ping_at`, `session_id`, `last_packet_type` et `keepalive_timeout_seconds` (null si inactif). |
+| `session` | Non | `connected`, `connected_at`, `last_packet_at`, `keepalive_seconds`. En session, aussi `ping_count`, `publish_count`, `last_ping_at`, `session_id`, `last_packet_type` et `keepalive_timeout_seconds` (null si inactif). Voir aussi les attributs de commande et TCP ci-dessus. |
 | `telemetry` | Oui | `last_telemetry_at`, date de réception par le pont d'une publication avec au moins un champ de mesure numérique reconnu avant filtrage des drapeaux MQTT. |
 | `statistics` | Oui | `disconnections`, `reconnections`, `keepalive_timeouts`, `telemetry_timeouts`, `broker_reconnections`, `last_disconnect_at`, `last_disconnect_reason`, `last_reconnect_at`, `last_downtime_seconds`, `windows`, `last_session_duration_seconds`, `disconnect_reasons`, `recent_closures`. |
 | `events` | Non | `event` (connected, disconnected, reconnected), `at`, `session_id` local au processus et, à la fermeture, le contexte décrit ci-dessous. Flux indicatif, sans garantie de livraison. |
@@ -209,4 +230,4 @@ python3 -B -m unittest -v test_bridge
 
 Fork du projet original [DKFR67](https://github.com/DKFR67/Home-Assistant-Aldes-EasyHome-PureAir-Connect-MQTT-Bridge), lui-même inspiré de [djo1338/aldes-mqtt-bridge](https://github.com/djo1338/aldes-mqtt-bridge) et des travaux de [aalmazanarbs/hassio_aldes](https://github.com/aalmazanarbs/hassio_aldes).
 
-Licence [MIT](LICENSE). Le copyright d'origine est conservé.
+Licence [MIT](LICENSE). © 2026 DKFR67 pour le projet d’origine. © 2026 [WeDloMiS](https://github.com/WeDloMiS) pour les modifications de ce fork.

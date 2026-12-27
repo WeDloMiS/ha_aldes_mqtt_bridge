@@ -49,7 +49,7 @@ HA_DISCOVERY_PREFIX = os.getenv("HA_DISCOVERY_PREFIX", "homeassistant")
 
 HOST = "0.0.0.0"
 PORT = 8883
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 
 def env_bool(name, default):
@@ -288,6 +288,8 @@ class UpstreamBridge:
             return
         # Never replay a command retained on Mosquitto during a reconnect.
         if msg.retain:
+            if self.diag and msg.topic.startswith(f"{PREFIX}/cmd/"):
+                self.diag.rejected("retained")
             log("upstream retained command ignored")
             return
         for cb in self.cmd_callbacks:
@@ -395,7 +397,7 @@ def publish_ha_discovery(client):
         topic = f"{HA_DISCO_PREFIX}/sensor/{base_id}/{obj_id}/config"
         client.publish(topic, json.dumps(cfg), qos=1, retain=True)
 
-    # Mode select : 4 ventilation modes + Programme. Vacances auto-resolves now / now+1d
+    # Mode select: four ventilation modes. Vacances auto-resolves now / now+1d
     # via a special "macro" topic the broker translates server-side (date math is hard in Jinja).
     mode_select_cfg = {
         "name": "Mode",
@@ -570,6 +572,14 @@ class Session:
             if not self.stop_event.is_set():
                 self.stop_reason = reason
                 self.stop_event.set()
+                # No producer can enqueue after the stop flag. Only the TLS
+                # owner can have a command already in flight.
+                while True:
+                    try:
+                        self.commands.get_nowait()
+                    except queue.Empty:
+                        break
+                    self.reject("session_closed")
 
     def check_deadlines(self, frame_deadline=None):
         self.progress = time.monotonic()
@@ -650,22 +660,28 @@ class Session:
             if kind == "PINGREQ" or kind == "PUBLISH":
                 self.diag.transport(self, tcp_snapshot(self.sock))
 
+    def reject(self, reason):
+        if self.diag:
+            self.diag.rejected(reason)
+        return False
+
     def queue_command(self, topic, payload, qos):
-        if self.stop_event.is_set():
-            return False
-        if isinstance(payload, str):
-            payload = payload.encode()
         if qos not in (0, 1) or not topic or "+" in topic or "#" in topic:
-            return False
+            return self.reject("invalid")
         try:
-            if len(topic.encode("utf-8")) > 65535:
-                return False
+            if isinstance(payload, str):
+                payload = payload.encode()
             if len(encode_string(topic)) + len(payload) + 2 > MAX_PACKET_SIZE:
-                return False
-            self.commands.put_nowait((time.monotonic(), topic, payload, qos))
+                return self.reject("invalid")
+            with self.stop_lock:
+                if self.stop_event.is_set():
+                    return self.reject("session_closed")
+                self.commands.put_nowait((time.monotonic(), topic, payload, qos))
             return True
-        except (queue.Full, UnicodeError, struct.error):
-            return False
+        except queue.Full:
+            return self.reject("queue_full")
+        except (UnicodeError, struct.error):
+            return self.reject("invalid")
 
     def drain_commands(self):
         # Limit each pass so inbound MQTT control packets cannot be starved.
@@ -676,6 +692,7 @@ class Session:
             except queue.Empty:
                 return
             if time.monotonic() - queued_at > COMMAND_TTL:
+                self.reject("stale")
                 log(f"{self.addr} stale queued command dropped")
                 continue
             body = encode_string(topic)
@@ -683,7 +700,11 @@ class Session:
                 self.pkt_id = (self.pkt_id % 65535) + 1
                 body += struct.pack(">H", self.pkt_id)
             body += payload
-            self.write(bytes([0x30 | (qos << 1)]) + encode_remaining_length(len(body)) + body)
+            try:
+                self.write(bytes([0x30 | (qos << 1)]) + encode_remaining_length(len(body)) + body)
+            except (OSError, SessionClosed):
+                self.reject("write_failed")
+                raise
             if self.diag:
                 self.diag.mode_sent(self, payload)
             log(f"inject: sent to {self.client_id} qos={qos} ({len(payload)} bytes)")
@@ -730,6 +751,8 @@ def send_publish_to_box(client_id, topic, payload, qos=1):
     with sessions_lock:
         sess = sessions.get(client_id)
     if not sess:
+        if bridge and bridge.diag:
+            bridge.diag.rejected("no_session")
         log(f"inject: client {client_id} not connected")
         return False
     if not sess.queue_command(topic, payload, qos):
@@ -938,12 +961,15 @@ def _macro_payload(macro):
     if m.startswith("vacances") or m == "w":
         # vacances / vacances1j / vacances7j / vacances14j → now → now + N days (default 1)
         days = 1
-        for n in (14, 7, 3, 1):
-            if m.endswith(f"{n}j") or m.endswith(f"{n}d"):
-                days = n; break
+        if m not in ("vacances", "w"):
+            durations = {f"vacances{n}{unit}": n for n in (1, 3, 7, 14) for unit in ("j", "d")}
+            if m not in durations:
+                return None
+            days = durations[m]
         fmt = "%Y%m%d%H%M%SZ"
-        start = datetime.now(timezone.utc).strftime(fmt)
-        end = (datetime.now(timezone.utc) + timedelta(days=days)).strftime(fmt)
+        now = datetime.now(timezone.utc)
+        start = now.strftime(fmt)
+        end = (now + timedelta(days=days)).strftime(fmt)
         return '{"method":"changeMode","params":["W' + start + end + '"]}'
     return None
 
@@ -970,6 +996,8 @@ def cmd_callback(topic, payload):
                 macro_name = ""
         translated = _macro_payload(macro_name)
         if not translated:
+            if bridge and bridge.diag:
+                bridge.diag.rejected("unknown_macro")
             log("unknown macro dropped")
             return
         relative = f"devices/{DEVICE_ID}/messages/devicebound/%24.to=%2Fdevices%2F{DEVICE_ID}%2Fmessages%2FdeviceBound"

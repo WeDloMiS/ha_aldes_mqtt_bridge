@@ -32,6 +32,69 @@ REASONS = {"keepalive_timeout", "telemetry_timeout", "client_disconnect", "conne
 
 
 MAX_CLOSURES = 10
+MAX_MODES = 10
+MODE_TIMEOUT = 900
+TARGETS = ("V", "W", "X", "Y")
+OUTCOMES = ("observed", "unconfirmed", "replaced", "interrupted")
+REJECTIONS = ("retained", "unknown_macro", "no_session", "invalid", "queue_full",
+              "stale", "session_closed", "write_failed")
+
+
+def empty_commands():
+    return dict(mode_history=[], mode_counts=dict.fromkeys(OUTCOMES, 0),
+                command_rejections=dict.fromkeys(REJECTIONS, 0), last_rejection=None)
+
+
+def validate_commands(data):
+    """Allow only bounded diagnostic metadata. Never restore an executable command."""
+    def stamp(value):
+        return (isinstance(value, str) and len(value) == 29 and value.endswith("+00:00")
+                and datetime.fromisoformat(value).isoformat(timespec="milliseconds") == value)
+
+    if not isinstance(data, dict) or data.keys() != empty_commands().keys():
+        raise ValueError
+    for key, names in (("mode_counts", OUTCOMES), ("command_rejections", REJECTIONS)):
+        counts = data[key]
+        if (not isinstance(counts, dict) or counts.keys() != set(names)
+                or any(type(n) is not int or not 0 <= n < 2**63 for n in counts.values())):
+            raise ValueError
+    refusal = data["last_rejection"]
+    if refusal is not None and not (isinstance(refusal, dict) and refusal.keys() == {"at", "reason"}
+                                    and stamp(refusal["at"]) and refusal["reason"] in REJECTIONS):
+        raise ValueError
+    rows = data["mode_history"]
+    if not isinstance(rows, list) or len(rows) > MAX_MODES:
+        raise ValueError
+    remaining = data["mode_counts"].copy()
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError
+        status = row.get("status")
+        keys = {"sent_at", "status", "target"}
+        if row.get("target") not in TARGETS or not stamp(row.get("sent_at")):
+            raise ValueError
+        if status == "pending":
+            if i:
+                raise ValueError
+        elif status in OUTCOMES:
+            remaining[status] -= 1
+            if remaining[status] < 0:
+                raise ValueError
+        else:
+            raise ValueError
+        if "observed" in row:
+            keys.update(("observed", "observed_at"))
+            if (row["observed"] not in TARGETS + ("Z",) or not stamp(row.get("observed_at"))
+                    or (row["observed"] == row["target"]) != (status == "observed")):
+                raise ValueError
+        if status == "observed":
+            keys.add("delay_seconds")
+            delay = row.get("delay_seconds")
+            if ("observed" not in row or type(delay) not in (int, float)
+                    or not 0 <= delay <= MODE_TIMEOUT):
+                raise ValueError
+        if row.keys() != keys:
+            raise ValueError
 
 
 def valid_closure(row):
@@ -94,6 +157,10 @@ def discover(client, prefix, discovery, device, interval, enabled):
                            "{{ dict(ping_count=value_json.get('ping_count'), "
                            "publish_count=value_json.get('publish_count'), "
                            "mode_command=value_json.get('mode_command'), tcp=value_json.get('tcp'), "
+                           "mode_history=value_json.get('mode_history', []), "
+                           "mode_counts=value_json.get('mode_counts'), "
+                           "command_rejections=value_json.get('command_rejections'), "
+                           "last_rejection=value_json.get('last_rejection'), "
                            "last_ping_at=value_json.get('last_ping_at')) | to_json }}"))
         if field == "disconnections":
             cfg.update(json_attributes_topic=root + topic,
@@ -134,6 +201,23 @@ class Diagnostics:
             pass
         except (OSError, ValueError, TypeError, OverflowError, RecursionError):
             log("Diagnostics: unreadable statistics, starting new counters")
+
+        # Separate file so older bridge versions can still read diagnostics.json.
+        self.command_path = path.with_name("mode_commands.json")
+        self.commands = empty_commands()
+        self.command_dirty = False
+        self.command_retry = 0
+        try:
+            commands = json.loads(self.command_path.read_text())
+            validate_commands(commands)
+            self.commands = commands
+            rows = commands["mode_history"]
+            if rows and rows[0]["status"] == "pending":
+                self._finish_mode("interrupted")
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+            log("Diagnostics: unreadable command history, keeping network statistics")
 
     def validate(self, saved):
         if not isinstance(saved, dict):
@@ -228,44 +312,85 @@ class Diagnostics:
                 self.session["tcp"] = tcp
                 self.pending.add("session")
 
+    def _commands_changed(self):
+        self.command_dirty = True
+        self.pending.add("session")
+
+    def rejected(self, reason):
+        with self.lock:
+            counts = self.commands["command_rejections"].copy()
+            counts[reason] += 1
+            self.commands.update(command_rejections=counts, last_rejection=dict(reason=reason, at=utc()))
+            self._commands_changed()
+
+    def _finish_mode(self, status, **updates):
+        # Caller holds the lock or is restoring the journal before startup.
+        rows = self.commands["mode_history"]
+        item = dict(rows[0], status=status, **updates)
+        counts = self.commands["mode_counts"].copy()
+        counts[status] += 1
+        self.commands.update(mode_history=[item] + rows[1:], mode_counts=counts)
+        if self.owner is not None:
+            self.session["mode_command"] = item
+        self.mode_deadline = None
+        self._commands_changed()
+
     def mode_sent(self, session, payload):
-        # Record only the four selectable targets after the worker wrote the frame.
+        # Only the owning worker calls this, after a successful local write.
         try:
             request = json.loads(payload)
-            mode = request["params"][0]
-            if request["method"] != "changeMode" or not isinstance(mode, str):
+            params = request["params"]
+            if request["method"] != "changeMode" or not isinstance(params, list) or len(params) != 1:
                 return
-        except (ValueError, TypeError, IndexError, KeyError, RecursionError):
+            mode = params[0]
+            if not isinstance(mode, str):
+                return
+            if mode.startswith("W") and len(mode) == 31:
+                start = datetime.strptime(mode[1:16], "%Y%m%d%H%M%SZ")
+                end = datetime.strptime(mode[16:], "%Y%m%d%H%M%SZ")
+                if start.year == 1 or end <= start:
+                    return
+                mode = "W"
+        except (ValueError, TypeError, KeyError, RecursionError):
             return
-        if mode.startswith("W") and len(mode) == 31 and not mode.startswith("W0001"):
-            mode = "W"
-        if mode not in ("V", "W", "X", "Y"):
+        if mode not in TARGETS:
             return
-        with self.lock:
-            if session is self.owner:
-                self.mode_deadline = time.monotonic() + 900
-                self.session["mode_command"] = dict(target=mode, sent_at=utc(), status="pending")
-                self.pending.add("session")
-
-    def expire_mode(self, tick):
-        if self.mode_deadline is not None and tick >= self.mode_deadline:
-            self.session["mode_command"] = dict(self.session["mode_command"], status="unconfirmed")
-            self.mode_deadline = None
-            self.pending.add("session")
-
-    def mode_seen(self, session, mode):
         with self.lock:
             if session is not self.owner:
                 return
-            self.expire_mode(time.monotonic())
+            tick = time.monotonic()
+            self.expire_mode(tick)
             if self.mode_deadline is not None:
-                item = self.session["mode_command"]
-                match = mode == item["target"]
-                self.session["mode_command"] = dict(item, observed=mode, observed_at=utc(),
-                                                    status="observed" if match else "pending")
-                if match:
-                    self.mode_deadline = None
-                self.pending.add("session")
+                self._finish_mode("replaced")
+            self.mode_deadline = tick + MODE_TIMEOUT
+            item = dict(target=mode, sent_at=utc(), status="pending")
+            self.session["mode_command"] = item
+            self.commands["mode_history"] = [item] + self.commands["mode_history"][:MAX_MODES-1]
+            self._commands_changed()
+
+    def expire_mode(self, tick):
+        with self.lock:
+            if self.mode_deadline is not None and tick >= self.mode_deadline:
+                self._finish_mode("unconfirmed")
+
+    def mode_seen(self, session, mode):
+        with self.lock:
+            if session is not self.owner or mode not in TARGETS + ("Z",):
+                return
+            tick = time.monotonic()
+            self.expire_mode(tick)
+            if self.mode_deadline is None:
+                return
+            item = self.session["mode_command"]
+            observation = dict(observed=mode, observed_at=utc())
+            if mode == item["target"]:
+                delay = tick - (self.mode_deadline - MODE_TIMEOUT)
+                self._finish_mode("observed", delay_seconds=round(max(0, delay), 3), **observation)
+            else:
+                item = dict(item, **observation)
+                self.session["mode_command"] = item
+                self.commands["mode_history"] = [item] + self.commands["mode_history"][1:]
+                self._commands_changed()
 
     def packet(self, session, kind, measurement):
         with self.lock:
@@ -286,6 +411,9 @@ class Diagnostics:
         with self.lock:
             if session is None or self.owner is not session:
                 return
+            self.expire_mode(time.monotonic())
+            if self.mode_deadline is not None:
+                self._finish_mode("interrupted")
             self.owner = None
             reason = reason.split(":")[0]
             reason = {"peer_closed": "connection_closed", "io_error": "unknown",
@@ -329,23 +457,22 @@ class Diagnostics:
                 self.pending.update(("heartbeat", "session", "statistics"))
             if self.retry_save and (tick >= self.retry_save or self.stopped):
                 self.dirty = True
-            if not (self.pending or self.dirty or self.events):
+            if self.command_retry and (tick >= self.command_retry or self.stopped):
+                self.command_dirty = True
+            if not (self.pending or self.dirty or self.events or self.command_dirty):
                 return
             save, self.dirty = self.dirty, False
             pending, self.pending = self.pending, set()
-            snapshot, session = self.data.copy(), self.session.copy()
+            save_commands, self.command_dirty = self.command_dirty, False
+            commands = self.commands.copy()
+            snapshot, session = self.data.copy(), dict(self.session, **commands)
             events = list(self.events)
             self.events.clear()
             healthy = self.owner is None or tick - self.owner.progress < 30
         if save:
-            try:
-                tmp = self.path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(snapshot))
-                os.replace(tmp, self.path)
-                self.retry_save = 0
-            except OSError:
-                self.retry_save = tick + 60
-                self.log("Diagnostics: statistics write failed, retry scheduled")
+            self.retry_save = self._save(self.path, snapshot, tick)
+        if save_commands:
+            self.command_retry = self._save(self.command_path, commands, tick)
         if not bridge.client.is_connected():
             return  # reconnect schedules a full snapshot, never replay live events
         history = snapshot.pop("history")
@@ -370,3 +497,13 @@ class Diagnostics:
             send("statistics", snapshot, True)
         for event in events:
             send("events", event)
+
+    def _save(self, path, snapshot, tick):
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(snapshot))
+            os.replace(tmp, path)
+            return 0
+        except OSError:
+            self.log(f"Diagnostics: {path.name} write failed, retry scheduled")
+            return tick + 60
