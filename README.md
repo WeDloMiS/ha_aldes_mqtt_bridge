@@ -51,7 +51,7 @@ Sauvegarder l’application et ses données, mettre à jour le pont seul, conser
 1. Installer et configurer Mosquitto et l'intégration MQTT de Home Assistant.
 2. Ouvrir la boutique des applications (anciennement modules complémentaires), puis ajouter ce dépôt :
 
-   `https://github.com/WeDloMiS/Home-Assistant-Aldes-EasyHome-PureAir-Connect-MQTT-Bridge`
+   `https://github.com/WeDloMiS/ha_aldes_mqtt_bridge`
 
 3. Installer **Aldes VMC Local Bridge (WeDloMiS)**. Ce dépôt n'est pas une intégration HACS.
 4. Renseigner les options ci-dessous, vérifier les prérequis réseau, puis démarrer l'application.
